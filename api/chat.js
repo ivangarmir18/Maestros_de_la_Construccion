@@ -2,7 +2,32 @@
  * BACKEND SERVERLESS PARA VERCEL (/api/chat)
  * Asistente Virtual Inteligente con Google Gemini
  * Maestros de la Construcción - Valencia
+ *
+ * Protecciones anti-abuso y control de cuota:
+ * - Límite por usuario/IP: 10 mensajes cada 24 horas
+ * - Anti-spam: mínimo 3 segundos entre mensajes y máx. 4 por minuto por IP
+ * - Cortacircuitos global por instancia: máx. 150 peticiones por hora
+ * - Validación estricta de método (solo POST), origen y longitud de entrada
+ * - Sin reintentos masivos ni llamadas innecesarias a /models
  */
+
+import crypto from 'crypto';
+
+const MAX_MESSAGES_PER_DAY = 10;
+const DAY_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_MESSAGES_PER_MINUTE = 4;
+const MINUTE_WINDOW_MS = 60 * 1000;
+const MIN_INTERVAL_MS = 3000;
+const GLOBAL_MAX_PER_HOUR = 150;
+const HOUR_WINDOW_MS = 60 * 60 * 1000;
+const MAX_MESSAGE_CHARS = 500;
+const MAX_HISTORY_ITEMS = 6;
+
+const COOKIE_NAME = 'mc_chat_quota';
+
+// Almacén en memoria (persiste mientras la instancia serverless está caliente)
+const ipStore = new Map();
+const globalBucket = { count: 0, windowStart: Date.now() };
 
 const SYSTEM_PROMPT = `Eres el Asesor Virtual oficial de "Maestros de la Construcción" en Valencia (España).
 Tu misión es atender, asesorar y resolver dudas sobre reformas y obras con naturalidad, seriedad y cercanía artesana, orientando al usuario para que solicite una visita técnica gratuita o contacte por WhatsApp.
@@ -41,84 +66,242 @@ REGLAS DE CONVERSACIÓN Y DERIVACIÓN (MUY IMPORTANTE):
    "Para ver tu estancia y darte un presupuesto exacto cerrado sin compromiso, lo ideal es que nos envíes fotos o nos escribas por WhatsApp al **722 851 328**. También podemos acordar un día para pasar a medir sin ningún coste."
 6. No inventes precios que contradigan las tarifas base de referencia.`;
 
-async function getEndpoints(apiKey) {
-  const priorityModels = [
-    'gemini-3.8-flash',
-    'gemini-3-flash',
-    'gemini-2.5-flash',
-    'gemini-2.0-flash',
-    'gemini-2.0-flash-lite',
-    'gemini-flash-latest',
-    'gemini-1.5-flash-latest'
-  ];
+// Lista acotada de modelos prioritarios (evita llamadas extra a /models y bucles largos)
+const PRIORITY_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-2.5-flash',
+  'gemini-2.0-flash'
+];
 
-  const endpoints = [];
-  for (const m of priorityModels) {
-    endpoints.push(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${apiKey}`);
-    endpoints.push(`https://generativelanguage.googleapis.com/v1/models/${m}:generateContent?key=${apiKey}`);
+function getClientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) {
+    return realIp.trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function isAllowedOrigin(req) {
+  const origin = (req.headers.origin || '').trim();
+  const referer = (req.headers.referer || '').trim();
+  const source = origin || referer;
+
+  if (!source) return false;
+
+  try {
+    const { hostname } = new URL(source);
+    return (
+      hostname === 'maestrosdelaconstruccion.es' ||
+      hostname === 'www.maestrosdelaconstruccion.es' ||
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname.endsWith('.vercel.app')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getSigningSecret(apiKey) {
+  return crypto
+    .createHash('sha256')
+    .update((process.env.CHAT_RATE_SECRET || apiKey || 'mc-valencia-quota') + ':quota-v1')
+    .digest('hex');
+}
+
+function parseCookies(req) {
+  const raw = req.headers.cookie || '';
+  const result = {};
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) result[key] = decodeURIComponent(val);
+  }
+  return result;
+}
+
+function readSignedQuotaCookie(req, secret, now) {
+  try {
+    const cookies = parseCookies(req);
+    const token = cookies[COOKIE_NAME];
+    if (!token) return null;
+
+    const [payloadB64, sig] = token.split('.');
+    if (!payloadB64 || !sig) return null;
+
+    const expectedSig = crypto
+      .createHmac('sha256', secret)
+      .update(payloadB64)
+      .digest('base64url');
+
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (
+      typeof parsed.count !== 'number' ||
+      typeof parsed.windowStart !== 'number' ||
+      now - parsed.windowStart >= DAY_WINDOW_MS
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function buildSignedQuotaCookie(count, windowStart, secret, isHttps) {
+  const payloadB64 = Buffer.from(JSON.stringify({ count, windowStart })).toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
+  const maxAge = Math.max(60, Math.ceil((DAY_WINDOW_MS - (Date.now() - windowStart)) / 1000));
+  const secureFlag = isHttps ? '; Secure' : '';
+  return `${COOKIE_NAME}=${payloadB64}.${sig}; Path=/; HttpOnly; SameSite=Lax${secureFlag}; Max-Age=${maxAge}`;
+}
+
+function pruneIpStore(now) {
+  if (ipStore.size < 500) return;
+  for (const [ip, record] of ipStore.entries()) {
+    if (now - record.dayStart >= DAY_WINDOW_MS) {
+      ipStore.delete(ip);
+    }
+  }
+}
+
+function checkAndUpdateRateLimit(req, res, secret) {
+  const now = Date.now();
+  pruneIpStore(now);
+
+  // 1. Cortacircuitos global por instancia (protección ante ataques distribuidos)
+  if (now - globalBucket.windowStart >= HOUR_WINDOW_MS) {
+    globalBucket.count = 0;
+    globalBucket.windowStart = now;
+  }
+  if (globalBucket.count >= GLOBAL_MAX_PER_HOUR) {
+    const resetInSeconds = Math.ceil((HOUR_WINDOW_MS - (now - globalBucket.windowStart)) / 1000);
+    return {
+      allowed: false,
+      reason: 'global_limit',
+      remaining: 0,
+      resetInSeconds,
+      message: 'El asistente virtual está recibiendo demasiadas consultas en este momento. Escríbenos por WhatsApp al 722 851 328 para atenderte al instante.'
+    };
   }
 
-  // Descubrimiento dinámico de modelos admitidos en la cuenta de Google AI Studio
-  try {
-    const listRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
-    if (listRes.ok) {
-      const data = await listRes.json();
-      if (Array.isArray(data.models)) {
-        // Filtrar modelos conversacionales (descartar embedding, vision-only, aqa, deep-research)
-        const validModels = data.models
-          .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-          .map(m => m.name.replace(/^models\//, ''))
-          .filter(name => !name.includes('embedding') && !name.includes('research') && !name.includes('aqa'));
+  // 2. Estado por IP + cookie firmada (toma el máximo para resistir reinicios en frío)
+  const ip = getClientIp(req);
+  let record = ipStore.get(ip);
 
-        // Ordenar: primero los modelos 'flash' rápidos, luego 'pro'
-        validModels.sort((a, b) => {
-          const aFlash = a.includes('flash') ? 2 : (a.includes('pro') ? 1 : 0);
-          const bFlash = b.includes('flash') ? 2 : (b.includes('pro') ? 1 : 0);
-          return bFlash - aFlash;
-        });
+  if (!record || now - record.dayStart >= DAY_WINDOW_MS) {
+    record = {
+      dayCount: 0,
+      dayStart: now,
+      minuteTimestamps: [],
+      lastRequestAt: 0
+    };
+  }
 
-        for (const name of validModels) {
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${name}:generateContent?key=${apiKey}`;
-          if (!endpoints.includes(url)) {
-            endpoints.push(url);
-          }
-        }
-      }
-    }
-  } catch (_) {}
+  const cookieQuota = readSignedQuotaCookie(req, secret, now);
+  const effectiveDayCount = Math.max(record.dayCount, cookieQuota ? cookieQuota.count : 0);
+  const effectiveDayStart = cookieQuota && cookieQuota.count > record.dayCount
+    ? cookieQuota.windowStart
+    : record.dayStart;
 
-  return endpoints;
+  // 3. Límite diario claro por usuario/IP (10 mensajes / 24h)
+  if (effectiveDayCount >= MAX_MESSAGES_PER_DAY) {
+    const resetInSeconds = Math.max(60, Math.ceil((DAY_WINDOW_MS - (now - effectiveDayStart)) / 1000));
+    return {
+      allowed: false,
+      reason: 'daily_limit',
+      remaining: 0,
+      resetInSeconds,
+      message: `Has alcanzado el límite de ${MAX_MESSAGES_PER_DAY} consultas diarias en el asistente virtual. Para continuar con tu reforma o pedir presupuesto, escríbenos por WhatsApp al 722 851 328.`
+    };
+  }
+
+  // 4. Anti-script: intervalo mínimo entre peticiones (3s)
+  if (record.lastRequestAt && now - record.lastRequestAt < MIN_INTERVAL_MS) {
+    const waitSec = Math.ceil((MIN_INTERVAL_MS - (now - record.lastRequestAt)) / 1000);
+    return {
+      allowed: false,
+      reason: 'cooldown',
+      remaining: MAX_MESSAGES_PER_DAY - effectiveDayCount,
+      resetInSeconds: waitSec,
+      message: `Por favor, espera ${waitSec} segundos antes de enviar otro mensaje.`
+    };
+  }
+
+  // 5. Anti-ráfaga: máximo 4 mensajes por minuto
+  record.minuteTimestamps = record.minuteTimestamps.filter(ts => now - ts < MINUTE_WINDOW_MS);
+  if (record.minuteTimestamps.length >= MAX_MESSAGES_PER_MINUTE) {
+    const oldest = record.minuteTimestamps[0];
+    const waitSec = Math.max(5, Math.ceil((MINUTE_WINDOW_MS - (now - oldest)) / 1000));
+    return {
+      allowed: false,
+      reason: 'burst',
+      remaining: MAX_MESSAGES_PER_DAY - effectiveDayCount,
+      resetInSeconds: waitSec,
+      message: `Has enviado varios mensajes muy seguidos. Espera ${waitSec} segundos para continuar.`
+    };
+  }
+
+  // Registrar consumo antes de llamar a Gemini
+  const newDayCount = effectiveDayCount + 1;
+  record.dayCount = newDayCount;
+  record.dayStart = effectiveDayStart;
+  record.lastRequestAt = now;
+  record.minuteTimestamps.push(now);
+  ipStore.set(ip, record);
+  globalBucket.count += 1;
+
+  const isHttps = req.headers['x-forwarded-proto'] === 'https' || process.env.VERCEL === '1';
+  res.setHeader('Set-Cookie', buildSignedQuotaCookie(newDayCount, effectiveDayStart, secret, isHttps));
+
+  return {
+    allowed: true,
+    remaining: Math.max(0, MAX_MESSAGES_PER_DAY - newDayCount),
+    limit: MAX_MESSAGES_PER_DAY
+  };
 }
 
 export default async function handler(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
-
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-
-  // GET diagnóstico
-  if (req.method === 'GET') {
-    if (!apiKey) {
-      return res.status(200).json({ status: 'error', reason: 'No GEMINI_API_KEY configurada' });
-    }
-    try {
-      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
-      const text = await resp.text();
-      let parsed;
-      try { parsed = JSON.parse(text); } catch (_) { parsed = text; }
-      return res.status(200).json({
-        keyLength: apiKey.length,
-        keyPrefix: apiKey.slice(0, 6) + '...',
-        googleHttpStatus: resp.status,
-        googleResponse: parsed
-      });
-    } catch (err) {
-      return res.status(200).json({ error: err.message });
-    }
-  }
+  res.setHeader('Cache-Control', 'no-store');
 
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Método no permitido. Utiliza POST.' });
+  }
+
+  // Bloquear scripts externos sin origen válido de la web
+  if (!isAllowedOrigin(req)) {
+    return res.status(403).json({ error: 'Origen no autorizado.' });
+  }
+
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const secret = getSigningSecret(apiKey);
+
+  // Aplicar control de cuota y anti-abuso ANTES de tocar la API de Gemini
+  const rateCheck = checkAndUpdateRateLimit(req, res, secret);
+  if (!rateCheck.allowed) {
+    res.setHeader('Retry-After', String(rateCheck.resetInSeconds || 60));
+    return res.status(429).json({
+      rateLimited: true,
+      reason: rateCheck.reason,
+      remaining: rateCheck.remaining,
+      limit: MAX_MESSAGES_PER_DAY,
+      resetInSeconds: rateCheck.resetInSeconds,
+      message: rateCheck.message
+    });
   }
 
   try {
@@ -128,22 +311,27 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: 'El mensaje es obligatorio.' });
     }
 
-    const cleanMessage = message.trim().slice(0, 800);
+    const cleanMessage = message.trim().slice(0, MAX_MESSAGE_CHARS);
+    if (!cleanMessage) {
+      return res.status(400).json({ error: 'El mensaje no puede estar vacío.' });
+    }
 
     if (!apiKey) {
       return res.status(200).json({
         fallback: true,
-        message: 'Clave GEMINI_API_KEY no configurada en el servidor.'
+        remaining: rateCheck.remaining,
+        limit: MAX_MESSAGES_PER_DAY,
+        message: 'Asistente temporalmente no disponible.'
       });
     }
 
-    // Construir contents alternando estrictamente
+    // Construir historial alternando estrictamente user / model
     const contents = [];
 
     if (Array.isArray(history)) {
       const validHistory = history
         .filter(item => item && (item.role === 'user' || item.role === 'model') && typeof item.text === 'string' && item.text.trim())
-        .slice(-6);
+        .slice(-MAX_HISTORY_ITEMS);
 
       let lastRole = null;
       for (const item of validHistory) {
@@ -153,7 +341,7 @@ export default async function handler(req, res) {
 
         contents.push({
           role,
-          parts: [{ text: item.text.trim().slice(0, 800) }]
+          parts: [{ text: item.text.trim().slice(0, MAX_MESSAGE_CHARS) }]
         });
         lastRole = role;
       }
@@ -175,16 +363,16 @@ export default async function handler(req, res) {
       contents,
       generationConfig: {
         temperature: 0.65,
-        maxOutputTokens: 800,
+        maxOutputTokens: 500,
         topP: 0.95
       }
     };
 
-    const endpoints = await getEndpoints(apiKey);
     let successfulData = null;
     let lastError = null;
 
-    for (const url of endpoints) {
+    for (const model of PRIORITY_MODELS) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
       try {
         const resp = await fetch(url, {
           method: 'POST',
@@ -195,47 +383,25 @@ export default async function handler(req, res) {
         if (resp.ok) {
           successfulData = await resp.json();
           break;
-        } else {
-          lastError = await resp.text();
+        }
+
+        lastError = `HTTP ${resp.status}`;
+        // Si Google devuelve cuota agotada (429) o clave inválida (401/403), no seguir probando modelos
+        if (resp.status === 429 || resp.status === 401 || resp.status === 403) {
+          break;
         }
       } catch (err) {
         lastError = err.message;
       }
     }
 
-    // Fallback de compatibilidad sin systemInstruction
     if (!successfulData) {
-      const directPayload = {
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: `${SYSTEM_PROMPT}\n\nConsulta del cliente:\n${cleanMessage}` }]
-          }
-        ],
-        generationConfig: { temperature: 0.65, maxOutputTokens: 800 }
-      };
-
-      for (const url of endpoints.slice(0, 4)) {
-        try {
-          const resp = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(directPayload)
-          });
-          if (resp.ok) {
-            successfulData = await resp.json();
-            break;
-          }
-        } catch (_) {}
-      }
-    }
-
-    if (!successfulData) {
-      console.error('Error definitivo llamando a Gemini API:', lastError);
+      console.error('Error llamando a Gemini API:', lastError);
       return res.status(200).json({
         fallback: true,
-        error: 'No se pudo conectar con ningún modelo Gemini disponible',
-        details: lastError
+        remaining: rateCheck.remaining,
+        limit: MAX_MESSAGES_PER_DAY,
+        error: 'No se pudo conectar con el servicio de respuesta'
       });
     }
 
@@ -247,9 +413,19 @@ export default async function handler(req, res) {
       .join('')
       .trim();
 
+    if (!replyText) {
+      return res.status(200).json({
+        fallback: true,
+        remaining: rateCheck.remaining,
+        limit: MAX_MESSAGES_PER_DAY
+      });
+    }
+
     return res.status(200).json({
       success: true,
-      reply: replyText
+      reply: replyText,
+      remaining: rateCheck.remaining,
+      limit: MAX_MESSAGES_PER_DAY
     });
 
   } catch (error) {
